@@ -1,0 +1,108 @@
+version: "3.9"
+
+# Local dev infra only. Production uses Aurora PostgreSQL + ElastiCache Redis
+# (see /infra/terraform, added in a later phase).
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: stock-journal-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: stockjournal
+      POSTGRES_PASSWORD: localdev
+      POSTGRES_DB: stock_journal
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stockjournal -d stock_journal"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: stock-journal-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    container_name: stock-journal-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000" # S3 API
+      - "9001:9001" # web console
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Phase 2 — Temporal. Separate Postgres instance for Temporal's own
+  # persistence (workflow history etc.) — deliberately not sharing the
+  # app's `postgres` service/database. Temporal owns and migrates its own
+  # schema via the auto-setup image; mixing that with the app's
+  # hand-migrated schema in the same Postgres instance would make the
+  # two migration stories tangle for no benefit.
+  temporal-postgres:
+    image: postgres:16-alpine
+    container_name: stock-journal-temporal-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: temporal
+      POSTGRES_PASSWORD: temporal
+    volumes:
+      - temporal_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U temporal"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  temporal:
+    image: temporalio/auto-setup:latest
+    container_name: stock-journal-temporal
+    restart: unless-stopped
+    depends_on:
+      temporal-postgres:
+        condition: service_healthy
+    environment:
+      DB: postgres12
+      DB_PORT: 5432
+      POSTGRES_USER: temporal
+      POSTGRES_PWD: temporal
+      POSTGRES_SEEDS: temporal-postgres
+    ports:
+      - "7233:7233" # gRPC frontend — apps/core and apps/workflows connect here
+
+  temporal-ui:
+    image: temporalio/ui:latest
+    container_name: stock-journal-temporal-ui
+    restart: unless-stopped
+    depends_on:
+      - temporal
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_CORS_ORIGINS: http://localhost:3000
+    ports:
+      - "8088:8080" # http://localhost:8088 — inspect workflow runs/history
+
+volumes:
+  postgres_data:
+  minio_data:
+  temporal_postgres_data:

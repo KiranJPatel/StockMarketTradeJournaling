@@ -1,0 +1,82 @@
+@import "tailwindcss";
+
+/*
+  Design system: "trading ledger" — grounded in the Indian bank/passbook
+  ledger aesthetic rather than a generic fintech dashboard. Cool sage
+  paper (not warm cream), deep ink-green text, a ticker-blue accent
+  (deliberately not terracotta), and profit/loss rendered as ink stamps
+  rather than flat colored chips. See calendar-stamp / tick-line below
+  for the two signature elements.
+*/
+@theme {
+  --color-paper: #eef0ea;
+  --color-paper-raised: #f6f7f3;
+  --color-ink: #1c2521;
+  --color-ink-soft: #4b564f;
+  --color-rule: #c7ccc0;
+  --color-profit: #1f7a4d;
+  --color-profit-soft: #e3efe6;
+  --color-loss: #a33b3b;
+  --color-loss-soft: #f4e7e5;
+  --color-accent: #2a5c8a;
+  --color-accent-soft: #e2eaf1;
+
+  --font-display: "Fraunces", ui-serif, Georgia, serif;
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", monospace;
+}
+
+html {
+  color-scheme: light;
+}
+
+body {
+  background-color: var(--color-paper);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+}
+
+/* Tabular figures everywhere numbers appear — ledger columns must align. */
+.font-mono,
+table {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Signature element 1: calendar heatmap rendered as ink stamps rather
+ * than flat GitHub-style squares — a circular ring like a passbook date
+ * stamp, filled by P&L sign, sized by magnitude. */
+.stamp {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  border: 1.5px solid transparent;
+  transition: transform 120ms ease;
+}
+.stamp:hover {
+  transform: scale(1.15);
+}
+.stamp[data-sign="profit"] {
+  border-color: var(--color-profit);
+  color: var(--color-profit);
+}
+.stamp[data-sign="loss"] {
+  border-color: var(--color-loss);
+  color: var(--color-loss);
+}
+.stamp[data-sign="flat"] {
+  border-color: var(--color-rule);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Visible keyboard focus, everywhere — no silent :focus-visible: none resets. */
+:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}

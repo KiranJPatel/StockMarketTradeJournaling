@@ -1,0 +1,14 @@
+{
+  "name": "Stock Journal",
+  "short_name": "Stock Journal",
+  "description": "A trading ledger for NSE equities and F&O — every trade, dated and stamped.",
+  "start_url": "/dashboard",
+  "display": "standalone",
+  "background_color": "#eef0ea",
+  "theme_color": "#1c2521",
+  "icons": [
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

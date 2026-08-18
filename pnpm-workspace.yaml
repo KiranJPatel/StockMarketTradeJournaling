@@ -1,0 +1,15 @@
+packages:
+  - "apps/*"
+  - "packages/*"
+
+# Patch-level security overrides for transitive dependencies pulled in by
+# NestJS/Prisma tooling itself (not anything this codebase depends on
+# directly) — see README's "Production hardening" section for the full
+# `pnpm audit` picture and which vulnerabilities these close vs. which
+# remain (multer/sharp/postcss/fast-uri, left alone because forcing those
+# risks actual breakage in @nestjs/platform-express's or Next's internal
+# assumptions, unlike these three drop-in patch bumps).
+overrides:
+  lodash: ">=4.17.23"
+  js-yaml: ">=4.2.0"
+  body-parser: ">=1.20.6"

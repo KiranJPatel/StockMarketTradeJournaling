@@ -1,0 +1,31 @@
+<!--
+  Source for public/icons/*.png (see generate-icons.mjs, run once at
+  authoring time — not part of the app's runtime or build). Echoes the
+  same "passbook ink-stamp" signature element app/globals.css's
+  `.stamp` class uses for the calendar heatmap: a circular ink ring on
+  paper, standing in for a date stamp — here holding a rising tick-line
+  instead of a P&L glyph, since the icon needs to read as "trading
+  ledger" at a glance rather than reference one specific screen's UI.
+  Same token values as app/globals.css's @theme block, duplicated here
+  because this file is rasterized standalone, outside of Tailwind.
+-->
+<svg viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
+  <rect width="512" height="512" rx="112" fill="#eef0ea" />
+  <circle cx="256" cy="256" r="176" fill="none" stroke="#1c2521" stroke-width="14" />
+  <!-- Ascending tick-line: three plotted points connected straight,
+       like a hand-ruled ledger line rather than a smooth market chart —
+       consistent with the passbook/ledger metaphor over a "generic
+       fintech dashboard" one (see globals.css's design-system comment). -->
+  <polyline
+    points="152,296 232,232 296,268 368,176"
+    fill="none"
+    stroke="#1f7a4d"
+    stroke-width="20"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <circle cx="152" cy="296" r="12" fill="#1f7a4d" />
+  <circle cx="232" cy="232" r="12" fill="#1f7a4d" />
+  <circle cx="296" cy="268" r="12" fill="#1f7a4d" />
+  <circle cx="368" cy="176" r="12" fill="#1f7a4d" />
+</svg>

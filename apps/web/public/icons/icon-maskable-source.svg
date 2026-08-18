@@ -1,0 +1,24 @@
+<!--
+  Maskable variant (manifest.json's "purpose": "maskable" icon) — same
+  content as icon-source.svg but with a full-bleed square background
+  instead of a rounded rect. Android/etc. apply their OWN mask shape
+  (circle, squircle, ...) to maskable icons, so baking in rx="112" here
+  would create double-rounding artifacts; the ring+tick-line content
+  already sits well within the required 80%-diameter safe zone.
+-->
+<svg viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
+  <rect width="512" height="512" fill="#eef0ea" />
+  <circle cx="256" cy="256" r="176" fill="none" stroke="#1c2521" stroke-width="14" />
+  <polyline
+    points="152,296 232,232 296,268 368,176"
+    fill="none"
+    stroke="#1f7a4d"
+    stroke-width="20"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <circle cx="152" cy="296" r="12" fill="#1f7a4d" />
+  <circle cx="232" cy="232" r="12" fill="#1f7a4d" />
+  <circle cx="296" cy="268" r="12" fill="#1f7a4d" />
+  <circle cx="368" cy="176" r="12" fill="#1f7a4d" />
+</svg>
