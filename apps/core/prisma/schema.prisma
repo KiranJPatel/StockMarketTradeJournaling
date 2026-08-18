@@ -1,0 +1,737 @@
+// Prisma schema — source of truth for Prisma Client's generated types and
+// for ordinary (non-partitioned) tables.
+//
+// IMPORTANT: `trades` is hash-partitioned by user_id into 16 partitions
+// (see §15 of the architecture doc / ADR-0003). Prisma's migration engine
+// does not understand PARTITION BY, so the physical DDL for this table is
+// NOT auto-generated — it's hand-written in
+// prisma/migrations/00000000000000_init/migration.sql. This schema file
+// still describes trades' logical shape correctly (Prisma Client only
+// needs column names/types to query it; it's agnostic to partitioning).
+//
+// Composite PK (id, userId) is required because Postgres mandates the
+// partition key be part of every unique constraint on a partitioned table.
+
+// Prisma ORM 7, Rust-free mode: no query engine binary (native or WASM)
+// is downloaded or shipped at all — `engineType = "client"` means Prisma
+// Client compiles queries in pure TypeScript and executes them through
+// the driver adapter (`@prisma/adapter-pg`, see PrismaService) using the
+// `pg` connection pool directly. GA since Prisma 6.16.
+generator client {
+  provider   = "prisma-client"
+  output     = "../generated/prisma-client"
+  engineType = "client"
+}
+
+datasource db {
+  provider = "postgresql"
+  // Connection URL lives in prisma.config.ts (Prisma ORM 7 requirement),
+  // not here.
+}
+
+enum TradeSegment {
+  EQUITY_DELIVERY
+  EQUITY_INTRADAY
+  FNO_FUTURES
+  FNO_OPTIONS
+}
+
+enum TradeSide {
+  BUY
+  SELL
+}
+
+enum TradeSource {
+  MANUAL
+  CSV_IMPORT
+  BROKER_SYNC
+}
+
+/** RBAC roles (architecture doc §22: "roles — user, support, admin —
+ * enforced via NestJS guards"). SUPPORT sits between the two: read-level
+ * operational access without ADMIN's ability to write rulesets/corporate
+ * actions — no endpoint currently checks for SUPPORT specifically, but
+ * the value exists so a future read-only admin surface doesn't need a
+ * migration to add it. */
+enum Role {
+  USER
+  SUPPORT
+  ADMIN
+}
+
+model User {
+  id               String         @id @default(uuid())
+  email            String         @unique
+  passwordHash     String         @map("password_hash")
+  displayName      String         @map("display_name")
+  role             Role           @default(USER)
+  totpSecret       String?        @map("totp_secret")
+  totpEnabled      Boolean        @default(false) @map("totp_enabled")
+  /** Argon2id hashes of one-time 2FA recovery codes, never plaintext. */
+  recoveryCodeHashes String[]     @map("recovery_code_hashes")
+  /** Bumped (never reset) by IdentityService.logoutAllDevices. Embedded
+   * as the `tv` claim in every refresh token issued; a refresh token
+   * whose `tv` doesn't match the user's CURRENT tokenVersion is rejected
+   * even though its signature and expiry are still valid — this is what
+   * makes "sign out everywhere" actually revoke already-issued refresh
+   * tokens instead of just clearing the calling device's cookie.
+   * Deliberately NOT checked on every access-token-validated request
+   * (see JwtStrategy's class doc) — access tokens are short-lived (15m
+   * default) by design, so the practical exposure window after a
+   * revocation is bounded by that TTL, and the tradeoff avoids adding a
+   * DB round-trip to the hot path of every authenticated request. */
+  tokenVersion     Int            @default(0) @map("token_version")
+  emailVerified    Boolean        @default(false) @map("email_verified")
+  /** SHA-256 hex digest of the verification token, never the plaintext
+   * token itself (the plaintext is single-use, emailed once, and never
+   * persisted) — same "store the hash, not the secret" posture as
+   * passwordHash/recoveryCodeHashes, just with a cheap hash instead of
+   * Argon2id since this is a high-entropy random token, not a
+   * low-entropy user-chosen secret. Unique so the verify endpoint can
+   * look a presented token straight up without also requiring an email/
+   * userId hint; cleared back to NULL once verified or superseded by a
+   * resend. */
+  emailVerificationTokenHash String? @unique @map("email_verification_token_hash")
+  emailVerificationExpiresAt DateTime? @map("email_verification_expires_at")
+  createdAt        DateTime       @default(now()) @map("created_at")
+  updatedAt        DateTime       @updatedAt @map("updated_at")
+
+  trades           Trade[]
+  journalEntries   JournalEntry[]
+  brokerConnections           BrokerConnection[]
+  corporateActionAdjustments  CorporateActionAdjustment[]
+  strategies                  Strategy[]
+  dailySummaries               DailySummary[]
+  taxReports                   TaxReport[]
+  taxLossCarryforwards          TaxLossCarryforward[]
+  communityProfile              CommunityProfile?
+  notificationPreference        NotificationPreference?
+
+  @@map("users")
+}
+
+model Trade {
+  id                 String       @default(uuid())
+  userId             String       @map("user_id")
+  symbol             String
+  segment            TradeSegment
+  side               TradeSide
+  quantity           Decimal      @db.Decimal(18, 4)
+  price              Decimal      @db.Decimal(18, 4)
+  fees               Decimal      @default(0) @db.Decimal(18, 4)
+  tradedAt           DateTime     @map("traded_at")
+  source             TradeSource
+  externalTradeId    String?      @map("external_trade_id")
+  brokerConnectionId String?      @map("broker_connection_id")
+  notes              String?
+  tags               String[]     @default([])
+  createdAt          DateTime     @default(now()) @map("created_at")
+  updatedAt          DateTime     @updatedAt @map("updated_at")
+
+  user               User           @relation(fields: [userId], references: [id])
+  journalEntries     JournalEntry[]
+  /** Set only for source = BROKER_SYNC. A partitioned child table
+   * referencing a normal (non-partitioned) parent by a single column is
+   * fine — the restriction Postgres has is on partitioned tables being
+   * the REFERENCED side, not the referencing side. */
+  brokerConnection   BrokerConnection? @relation(fields: [brokerConnectionId], references: [id])
+  strategyLeg        StrategyLeg?
+  contractNoteEntries ContractNoteEntry[]
+
+  @@id([id, userId])
+  // Dedupe key for future broker sync (Phase 2). NULL external_trade_id
+  // rows (all of Phase 1's manual/CSV trades) are exempt from uniqueness —
+  // Postgres treats each NULL as distinct.
+  @@unique([userId, externalTradeId])
+  @@index([userId, tradedAt])
+  @@index([userId, symbol])
+  @@map("trades")
+}
+
+model JournalEntry {
+  id             String   @id @default(uuid())
+  userId         String   @map("user_id")
+  /** Denormalized alongside tradeId so the (tradeId, userId) composite FK
+   * below can reference trades' partitioned composite PK. */
+  tradeId        String?  @map("trade_id")
+  title          String
+  body           String
+  tags           String[] @default([])
+  screenshotUrls String[] @default([]) @map("screenshot_urls")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  user           User     @relation(fields: [userId], references: [id])
+  trade          Trade?   @relation(fields: [tradeId, userId], references: [id, userId])
+
+  @@index([userId, createdAt])
+  @@index([tradeId])
+  @@map("journal_entries")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Phase 2 — Broker Sync
+// ─────────────────────────────────────────────────────────────────────────
+
+enum BrokerName {
+  ZERODHA
+  UPSTOX
+  ANGEL_ONE
+  FIVEPAISA
+  IIFL
+}
+
+enum BrokerConnectionStatus {
+  PENDING_AUTH
+  ACTIVE
+  AUTH_EXPIRED
+  REVOKED
+  ERROR
+}
+
+model BrokerConnection {
+  id     String                  @id @default(uuid())
+  userId String                  @map("user_id")
+  broker BrokerName
+  status BrokerConnectionStatus @default(PENDING_AUTH)
+
+  // Envelope encryption (architecture doc §22): the access/refresh tokens
+  // are AES-256-GCM ciphertext; the per-record data key is itself wrapped
+  // by KMS (LocalKmsProvider in dev, AWS KMS in prod). Plaintext tokens
+  // are decrypted only inside a Temporal activity — see
+  // apps/workflows/src/activities and EncryptionService. NEVER read
+  // outside that path; the global response-denylist interceptor also
+  // strips these field names defense-in-depth.
+  encryptedAccessToken  Bytes? @map("encrypted_access_token")
+  accessTokenIv         Bytes? @map("access_token_iv")
+  accessTokenAuthTag    Bytes? @map("access_token_auth_tag")
+  encryptedRefreshToken Bytes? @map("encrypted_refresh_token")
+  refreshTokenIv        Bytes? @map("refresh_token_iv")
+  refreshTokenAuthTag   Bytes? @map("refresh_token_auth_tag")
+  wrappedDataKey        Bytes? @map("wrapped_data_key")
+  kmsKeyId              String? @map("kms_key_id")
+
+  /** Broker's own client ID — display-only, not a secret. */
+  externalUserId String?   @map("external_user_id")
+  lastSyncedAt   DateTime? @map("last_synced_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  user     User      @relation(fields: [userId], references: [id])
+  trades   Trade[]
+  syncRuns SyncRun[]
+
+  // One connection per (user, broker) — reconnecting replaces tokens on
+  // the same row rather than creating a duplicate.
+  @@unique([userId, broker])
+  @@index([userId])
+  @@map("broker_connections")
+}
+
+enum SyncRunStatus {
+  RUNNING
+  SUCCEEDED
+  FAILED
+}
+
+model SyncRun {
+  id                 String        @id @default(uuid())
+  brokerConnectionId String        @map("broker_connection_id")
+  userId             String        @map("user_id")
+  /** The Temporal workflow ID. Doubles as our dedup key (architecture doc
+   * §19: "dedup via workflow-ID-per-connection") — see
+   * BrokerService.triggerSync for how the ID is derived deterministically
+   * from (brokerConnectionId, dateWindow) so a duplicate trigger for the
+   * same window is a Temporal-level no-op, not an app-level race. */
+  workflowId     String        @map("workflow_id")
+  status         SyncRunStatus @default(RUNNING)
+  tradesFetched  Int           @default(0) @map("trades_fetched")
+  tradesInserted Int           @default(0) @map("trades_inserted")
+  tradesUpdated  Int           @default(0) @map("trades_updated")
+  tradesSkipped  Int           @default(0) @map("trades_skipped")
+  errorMessage   String?       @map("error_message")
+  startedAt      DateTime      @default(now()) @map("started_at")
+  finishedAt     DateTime?     @map("finished_at")
+
+  brokerConnection BrokerConnection @relation(fields: [brokerConnectionId], references: [id])
+
+  @@unique([workflowId])
+  @@index([brokerConnectionId, startedAt])
+  @@map("sync_runs")
+}
+
+enum CorporateActionType {
+  SPLIT
+  BONUS
+  DIVIDEND
+}
+
+enum CorporateActionStatus {
+  DETECTED
+  PROCESSING
+  COMPLETED
+}
+
+/** A market-wide event (e.g. "RELIANCE 1:1 bonus, ex-date 2026-05-10") —
+ * not user-specific. Fans out to a CorporateActionAdjustment per affected
+ * user/trade via CorporateActionReconciliationWorkflow. */
+model CorporateAction {
+  id             String                 @id @default(uuid())
+  symbol         String
+  actionType     CorporateActionType    @map("action_type")
+  /** Split/bonus expressed as a ratio: e.g. a 1:5 split is ratioFrom=1,
+   * ratioTo=5 (every 1 share becomes 5). Unused for DIVIDEND. */
+  ratioFrom      Int?                   @map("ratio_from")
+  ratioTo        Int?                   @map("ratio_to")
+  amountPerShare Decimal?               @db.Decimal(18, 4) @map("amount_per_share")
+  exDate         DateTime               @map("ex_date")
+  status         CorporateActionStatus  @default(DETECTED)
+  createdAt      DateTime               @default(now()) @map("created_at")
+
+  adjustments CorporateActionAdjustment[]
+
+  @@index([symbol, exDate])
+  @@map("corporate_actions")
+}
+
+enum AdjustmentStatus {
+  PENDING
+  ACCEPTED
+  REJECTED
+  AUTO_APPLIED
+}
+
+/** One proposed adjustment to one user's one trade. Sits PENDING until a
+ * Temporal signal (user accept/reject in the UI) resolves it — see
+ * CorporateActionReconciliationWorkflow. Stores the exact proposed
+ * quantity/price so accepting applies precisely what the user reviewed,
+ * not a value silently recomputed (and possibly drifted) at accept time. */
+model CorporateActionAdjustment {
+  id                String           @id @default(uuid())
+  corporateActionId String           @map("corporate_action_id")
+  userId            String           @map("user_id")
+  tradeId           String           @map("trade_id")
+  workflowId        String           @map("workflow_id")
+  proposedQuantity  Decimal          @db.Decimal(18, 4) @map("proposed_quantity")
+  proposedPrice     Decimal          @db.Decimal(18, 4) @map("proposed_price")
+  status            AdjustmentStatus @default(PENDING)
+  decidedAt         DateTime?        @map("decided_at")
+  createdAt         DateTime         @default(now()) @map("created_at")
+
+  corporateAction CorporateAction @relation(fields: [corporateActionId], references: [id])
+  user            User            @relation(fields: [userId], references: [id])
+  // Composite FK against trades' partitioned PK — same pattern as
+  // JournalEntry, and for the same reason: it's a DB-enforced guarantee
+  // that an adjustment can never be proposed against another user's trade.
+  trade           Trade           @relation(fields: [tradeId, userId], references: [id, userId])
+
+  @@unique([corporateActionId, tradeId])
+  @@index([userId, status])
+  @@map("corporate_action_adjustments")
+}
+
+/** Append-only. Enforced at the DB level too — see the migration's
+ * audit_log triggers, not just service-layer convention. */
+model AuditLog {
+  id         String   @id @default(uuid())
+  userId     String   @map("user_id")
+  action     String
+  entityType String   @map("entity_type")
+  entityId   String   @map("entity_id")
+  metadata   Json?
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([userId, createdAt])
+  @@index([entityType, entityId])
+  @@map("audit_log")
+}
+
+enum OutboxEventStatus {
+  PENDING
+  /** Claimed by one dispatcher instance and currently being handled —
+   * see OutboxDispatcherService's claimBatch doc for why this state
+   * exists: it's what lets multiple dispatcher processes (horizontal
+   * scaling) poll the same table without two of them handling the same
+   * row twice. */
+  DISPATCHING
+  DISPATCHED
+  FAILED
+}
+
+/** Transactional outbox for the in-process event bus (architecture doc
+ * §22: "communicating cross-module only through an in-process event bus
+ * backed by a transactional outbox table"). A row here is written in the
+ * SAME transaction as the domain write it describes, so a crash between
+ * "trade inserted" and "event published" is impossible — the dispatcher
+ * (OutboxDispatcher, polling) picks up PENDING rows after commit. */
+model OutboxEvent {
+  id           String            @id @default(uuid())
+  eventType    String            @map("event_type")
+  payload      Json
+  status       OutboxEventStatus @default(PENDING)
+  attempts     Int               @default(0)
+  lastError    String?           @map("last_error")
+  createdAt    DateTime          @default(now()) @map("created_at")
+  /** Set when a dispatcher instance claims this row (moves it to
+   * DISPATCHING). A row stuck in DISPATCHING for longer than the
+   * dispatcher's claim-timeout is treated as an orphan from a crashed
+   * process and reclaimed — see OutboxDispatcherService. */
+  claimedAt    DateTime?         @map("claimed_at")
+  dispatchedAt DateTime?         @map("dispatched_at")
+
+  @@index([status, createdAt])
+  @@map("outbox_events")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Phase 3 — Strategies, Analytics deep-dive, pre-aggregation
+// ─────────────────────────────────────────────────────────────────────────
+
+/** A user-defined (or auto-suggested, then confirmed) grouping of F&O
+ * legs traded as one position — e.g. a bull call spread's two option
+ * legs, or an iron condor's four. Combined P&L for a strategy sums the
+ * FIFO-matched realized P&L of every trade tagged as one of its legs
+ * (see business-logic/strategy-pnl.ts) — this table only owns the
+ * grouping, not a duplicate P&L computation. */
+model Strategy {
+  id         String   @id @default(uuid())
+  userId     String   @map("user_id")
+  name       String
+  underlying String
+  notes      String?
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  user User          @relation(fields: [userId], references: [id])
+  legs StrategyLeg[]
+
+  @@index([userId, underlying])
+  @@map("strategies")
+}
+
+model StrategyLeg {
+  id         String   @id @default(uuid())
+  strategyId String   @map("strategy_id")
+  tradeId    String   @map("trade_id")
+  userId     String   @map("user_id")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  strategy Strategy @relation(fields: [strategyId], references: [id])
+  // Composite FK against trades' partitioned PK — same pattern as
+  // journal_entries/corporate_action_adjustments: DB-enforced, a leg can
+  // never point at a trade belonging to a different user.
+  trade    Trade    @relation(fields: [tradeId, userId], references: [id, userId])
+
+  // A trade can be a leg of at most one strategy — @unique on tradeId
+  // alone (not the pair) enforces that directly.
+  @@unique([tradeId])
+  @@index([strategyId])
+  @@map("strategy_legs")
+}
+
+/** Nightly pre-aggregation (architecture doc §Phase-1-note: "pre-
+ * aggregation comes in Phase 3"). One row per (user, calendar day) for
+ * every day that's fully closed — AnalyticsService reads from here for
+ * historical days and falls back to computing on read only for the
+ * current, still-in-progress day. See DailySummaryCronService for what
+ * populates it and why "yesterday and earlier" is the cutoff. */
+model DailySummary {
+  id           String   @id @default(uuid())
+  userId       String   @map("user_id")
+  date         DateTime @db.Date
+  totalPnl     Decimal  @db.Decimal(18, 4) @map("total_pnl")
+  totalFees    Decimal  @db.Decimal(18, 4) @map("total_fees")
+  /** Sum of winning positions' P&L and losing positions' P&L, stored
+   * separately (totalPnl = winPnl + lossPnl always) — needed because
+   * avgWin/avgLoss/profitFactor can't be reconstructed from totalPnl and
+   * win/loss counts alone once data is aggregated across many days. An
+   * earlier draft of this schema only stored totalPnl and found that out
+   * the hard way while writing from-daily-summaries.ts. */
+  winPnl       Decimal  @db.Decimal(18, 4) @map("win_pnl")
+  lossPnl      Decimal  @db.Decimal(18, 4) @map("loss_pnl")
+  /** Sum of entryPrice × quantity for every closed position that exited
+   * this day — matches exactly what computeEquityCurve (the live path)
+   * sums per day for its cumulativePnlPct denominator, so the
+   * pre-aggregated equity curve reconstructs identically instead of
+   * degrading to a 0%/unavailable percentage. */
+  capitalDeployed Decimal @db.Decimal(18, 4) @map("capital_deployed")
+  closedTrades Int      @map("closed_trades")
+  winCount     Int      @map("win_count")
+  lossCount    Int      @map("loss_count")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@unique([userId, date])
+  @@map("daily_summaries")
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Phase 4 — Tax Center, Community, Notifications
+// ─────────────────────────────────────────────────────────────────────────
+
+/**
+ * A versioned set of tax parameters for one assessment year. Indian tax
+ * rates/thresholds change essentially every Union Budget — a TaxReport
+ * references the exact ruleset version used to generate it, so a report
+ * generated in June stays reproducible even if the CURRENT ruleset for
+ * that assessment year is later revised (a new ruleset ROW gets added,
+ * not this one edited). NOT tax advice — see the business-logic module
+ * doc for the full caveat this schema exists to support responsibly.
+ */
+model TaxRuleset {
+  id                        String   @id @default(uuid())
+  assessmentYear            String   @map("assessment_year") // "2026-27"
+  version                   Int      @default(1)
+  stcgRatePct               Decimal  @db.Decimal(5, 2) @map("stcg_rate_pct")
+  ltcgRatePct               Decimal  @db.Decimal(5, 2) @map("ltcg_rate_pct")
+  ltcgExemptionThreshold    Decimal  @db.Decimal(18, 4) @map("ltcg_exemption_threshold")
+  equityHoldingPeriodMonths Int      @default(12) @map("equity_holding_period_months")
+  taxAuditTurnoverThreshold Decimal  @db.Decimal(18, 4) @map("tax_audit_turnover_threshold")
+  notes                     String?
+  createdAt                 DateTime @default(now()) @map("created_at")
+
+  reports TaxReport[]
+
+  @@unique([assessmentYear, version])
+  @@map("tax_rulesets")
+}
+
+enum TaxReportStatus {
+  GENERATING
+  READY
+  FAILED
+}
+
+/**
+ * An IMMUTABLE snapshot once status = READY — the numeric fields and
+ * `reportData` are computed once at generation time and never
+ * recomputed in place, even if trades change afterward (see
+ * TaxReportService: regenerating means creating a new row, not updating
+ * this one). That immutability is the point: a CA-facing report must
+ * show the same numbers every time it's viewed.
+ */
+model TaxReport {
+  id                    String          @id @default(uuid())
+  userId                String          @map("user_id")
+  assessmentYear        String          @map("assessment_year")
+  taxRulesetId          String          @map("tax_ruleset_id")
+  status                TaxReportStatus @default(GENERATING)
+  speculativeIncome     Decimal?        @db.Decimal(18, 4) @map("speculative_income")
+  nonSpeculativeIncome  Decimal?        @db.Decimal(18, 4) @map("non_speculative_income")
+  shortTermCapitalGains Decimal?        @db.Decimal(18, 4) @map("short_term_capital_gains")
+  longTermCapitalGains  Decimal?        @db.Decimal(18, 4) @map("long_term_capital_gains")
+  fnoTurnover           Decimal?        @db.Decimal(18, 4) @map("fno_turnover")
+  auditApplicable       Boolean?        @map("audit_applicable")
+  /** Full computed breakdown (per-position classification, turnover
+   * contribution per trade, etc.) — stored so PDF/CSV export never needs
+   * to recompute against possibly-since-changed trade data. */
+  reportData            Json?           @map("report_data")
+  errorMessage          String?         @map("error_message")
+  generatedAt           DateTime?       @map("generated_at")
+  createdAt             DateTime        @default(now()) @map("created_at")
+
+  user       User       @relation(fields: [userId], references: [id])
+  taxRuleset TaxRuleset @relation(fields: [taxRulesetId], references: [id])
+  sourceCarryforwards TaxLossCarryforward[]
+
+  @@index([userId, assessmentYear])
+  @@map("tax_reports")
+}
+
+/** See `modules/tax/business-logic/loss-carryforward.ts`'s module doc
+ * comment for the set-off compatibility rules and carryforward periods
+ * this enum's four members correspond to. */
+enum LossType {
+  STCL
+  LTCL
+  SPECULATIVE
+  NON_SPECULATIVE
+}
+
+/**
+ * One row per unabsorbed loss from a given assessment year, in a given
+ * head — created when TaxService.generateReport finds a head still
+ * negative after same-year set-off (see loss-carryforward.ts), consumed
+ * (remainingAmount decremented) by later years' generateReport calls
+ * applying it against compatible gains. `sourceReportId` links back to
+ * the TaxReport that ORIGINATED this carryforward, for audit
+ * traceability — never mutated after creation, unlike remainingAmount.
+ */
+model TaxLossCarryforward {
+  id                     String   @id @default(uuid())
+  userId                 String   @map("user_id")
+  lossType               LossType @map("loss_type")
+  /** The assessment year the loss was computed in — NOT when it's being
+   * used. isCarryforwardStillUsable derives the expiry window from this. */
+  incurredAssessmentYear String   @map("incurred_assessment_year")
+  originalAmount         Decimal  @db.Decimal(18, 4) @map("original_amount")
+  remainingAmount        Decimal  @db.Decimal(18, 4) @map("remaining_amount")
+  sourceReportId         String?  @map("source_report_id")
+  createdAt              DateTime @default(now()) @map("created_at")
+  updatedAt              DateTime @updatedAt @map("updated_at")
+
+  user   User       @relation(fields: [userId], references: [id])
+  source TaxReport? @relation(fields: [sourceReportId], references: [id])
+
+  @@index([userId, lossType, remainingAmount])
+  @@map("tax_loss_carryforwards")
+}
+
+enum ContractNoteMatchStatus {
+  PENDING
+  MATCHED
+  DISCREPANCY
+  UNMATCHED
+}
+
+/** A structured line item from a broker contract note — however it got
+ * there (manual entry today; PDF parsing is a real follow-up, not
+ * attempted here, see the tax module README section). Reconciliation
+ * diffs these against `trades` and flags mismatches rather than
+ * silently trusting either source. */
+model ContractNoteEntry {
+  id                 String                  @id @default(uuid())
+  userId             String                  @map("user_id")
+  tradeDate          DateTime                @db.Date @map("trade_date")
+  symbol             String
+  side               TradeSide
+  quantity           Decimal                 @db.Decimal(18, 4)
+  price              Decimal                 @db.Decimal(18, 4)
+  fees               Decimal                 @db.Decimal(18, 4) @default(0)
+  matchStatus        ContractNoteMatchStatus @default(PENDING) @map("match_status")
+  matchedTradeId     String?                 @map("matched_trade_id")
+  discrepancyDetails Json?                   @map("discrepancy_details")
+  createdAt          DateTime                @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id])
+  // Composite FK against trades' partitioned PK, same pattern/reason as
+  // journal_entries and strategy_legs — a contract note entry can never
+  // be matched to another user's trade, enforced by the database.
+  matchedTrade Trade? @relation(fields: [matchedTradeId, userId], references: [id, userId])
+
+  @@index([userId, tradeDate])
+  @@map("contract_note_entries")
+}
+
+/** Opt-in only — a row here (with optedIn = true) is what makes a user
+ * eligible to appear in leaderboard queries at all; the k-anonymity
+ * check in community/business-logic/leaderboard.ts is a second,
+ * independent gate on top of this, not a substitute for it. */
+model CommunityProfile {
+  id        String   @id @default(uuid())
+  userId    String   @unique @map("user_id")
+  /** Never the user's real name/email — a chosen handle, since this
+   * feeds a PUBLIC leaderboard. */
+  handle    String   @unique
+  optedIn   Boolean  @default(false) @map("opted_in")
+  /** Set by an admin resolving a CommunityReport as ACTIONED — see that
+   * model's doc comment. A banned profile is excluded from
+   * getLeaderboard() regardless of optedIn (banning doesn't require the
+   * person to un-opt-in themselves, and re-setting optedIn=true while
+   * banned does NOT lift the ban — see CommunityService.upsertProfile). */
+  banned       Boolean  @default(false)
+  bannedReason String?  @map("banned_reason")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@map("community_profiles")
+}
+
+enum CommunityReportStatus {
+  PENDING
+  DISMISSED
+  ACTIONED
+}
+
+/**
+ * Moderation for the opt-in leaderboard (architecture doc's community
+ * section calls for opt-in + k-anonymity as the privacy gate, but named
+ * no moderation layer beyond that — a real gap, since opt-in alone
+ * doesn't stop someone from choosing an abusive handle). Any
+ * authenticated user can file a report against a handle; an admin
+ * (RolesGuard) resolves it as ACTIONED (bans the reported profile) or
+ * DISMISSED.
+ *
+ * No foreign key to `users` for either reporter or reported — same
+ * reasoning as NOT applying to audit_log (a moderation record has value
+ * independent of whether either account still exists) BUT, unlike
+ * audit_log, this table is NOT exempted from DPDP account deletion:
+ * IdentityService.deleteAccount explicitly deletes a departing user's
+ * rows here (both ones they filed and ones filed against them) since,
+ * unlike a security audit trail, there's no comparable reason to retain
+ * a specific person's moderation history after they've exercised their
+ * right to erasure.
+ */
+model CommunityReport {
+  id               String                @id @default(uuid())
+  reporterUserId   String                @map("reporter_user_id")
+  reportedUserId   String                @map("reported_user_id")
+  reason           String
+  status           CommunityReportStatus @default(PENDING)
+  resolvedByUserId String?               @map("resolved_by_user_id")
+  resolvedAt       DateTime?             @map("resolved_at")
+  createdAt        DateTime              @default(now()) @map("created_at")
+
+  @@index([status, createdAt])
+  @@index([reportedUserId])
+  @@map("community_reports")
+}
+
+model NotificationPreference {
+  id              String   @id @default(uuid())
+  userId          String   @unique @map("user_id")
+  emailEnabled    Boolean  @default(true) @map("email_enabled")
+  webPushEnabled  Boolean  @default(false) @map("web_push_enabled")
+  telegramEnabled Boolean  @default(false) @map("telegram_enabled")
+  telegramChatId  String?  @map("telegram_chat_id")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@map("notification_preferences")
+}
+
+model PushSubscription {
+  id        String   @id @default(uuid())
+  userId    String   @map("user_id")
+  endpoint  String
+  p256dhKey String   @map("p256dh_key")
+  authKey   String   @map("auth_key")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@unique([userId, endpoint])
+  @@map("push_subscriptions")
+}
+
+enum NotificationChannelType {
+  EMAIL
+  WEB_PUSH
+  TELEGRAM
+}
+
+enum NotificationStatus {
+  SENT
+  FAILED
+}
+
+/** Append-only send log — same "why" as audit_log (Phase 2), though this
+ * one doesn't have a DB-level immutability trigger since it's
+ * operational telemetry, not a compliance/security record; unlike
+ * audit_log, an ops process legitimately might want to prune old rows. */
+model NotificationLog {
+  id           String                  @id @default(uuid())
+  userId       String                  @map("user_id")
+  channel      NotificationChannelType
+  eventType    String                  @map("event_type")
+  status       NotificationStatus
+  errorMessage String?                 @map("error_message")
+  sentAt       DateTime?               @map("sent_at")
+  createdAt    DateTime                @default(now()) @map("created_at")
+
+  @@index([userId, createdAt])
+  @@map("notification_log")
+}
